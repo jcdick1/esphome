@@ -33,6 +33,25 @@ enum State {
   STOPPED,
 };
 
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+// Number of snapshot buffers. Two is enough: a near miss always precedes the detection of the same utterance, and
+// one upload must be able to run while the next capture is taken.
+static const uint8_t CAPTURE_SLOTS = 2;
+
+// Metadata describing a snapshot of the audio that immediately preceded a model firing. Queued from the inference
+// task and consumed by the upload task, so it must stay trivially copyable.
+struct CaptureEvent {
+  char wake_word[32];
+  uint8_t average_probability;
+  uint8_t max_probability;
+  bool detected;         // False when only the capture cutoff was crossed, not the detection cutoff
+  bool blocked_by_vad;   // Detection cutoff was crossed, but the VAD model vetoed it
+  uint32_t samples;      // Valid samples in the snapshot slot
+  uint32_t sample_rate;
+  uint8_t slot;          // Which snapshot slot holds this capture's audio
+};
+#endif
+
 class MicroWakeWord final : public Component
 #ifdef USE_OTA_STATE_LISTENER
     ,
@@ -65,6 +84,36 @@ class MicroWakeWord final : public Component
   void set_stop_after_detection(bool stop_after_detection) { this->stop_after_detection_ = stop_after_detection; }
 
   void set_task_stack_in_psram(bool task_stack_in_psram) { this->task_stack_in_psram_ = task_stack_in_psram; }
+
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+  void set_capture_url(const char *capture_url) { this->capture_url_ = capture_url; }
+  void set_capture_duration_ms(uint32_t capture_duration_ms) { this->capture_duration_ms_ = capture_duration_ms; }
+  void set_capture_probability_cutoff(uint8_t capture_probability_cutoff) {
+    this->capture_probability_cutoff_ = capture_probability_cutoff;
+  }
+  void set_capture_min_interval_ms(uint32_t capture_min_interval_ms) {
+    this->capture_min_interval_ms_ = capture_min_interval_ms;
+  }
+
+  /// @brief Keeps recording for this long after the event before taking the snapshot. A capture otherwise ends at
+  /// the instant the model crossed, which truncates the audio the model was still responding to and makes offline
+  /// scoring disagree with the device. The clip becomes capture_duration + capture_post_roll long.
+  void set_capture_post_roll_ms(uint32_t capture_post_roll_ms) { this->capture_post_roll_ms_ = capture_post_roll_ms; }
+
+  /// @brief Bypasses the capture cutoff entirely, turning capture into a rolling recorder of whatever the microphone
+  /// hears, rate limited only by capture_min_interval. Intended for harvesting known-negative audio (an evening of
+  /// television, music) where the point is the device's own microphone and room, not the model's opinion.
+  ///
+  /// This cannot be expressed as a low cutoff. A cutoff is a probability threshold, so the lowest one that still
+  /// captures anything is 1/255 (0.4%) -- and audio scoring below that is the large majority of wall clock, so a
+  /// cutoff of 1 samples only the fifth of the time the DEPLOYED model was already near its own boundary. Clips
+  /// selected that way cannot measure a different model's false accepts: its fires in the unrecorded remainder are
+  /// invisible, which flatters any challenger. Hence a separate flag rather than a smaller number.
+  /// @param capture_everything (bool) True to capture continuously, false to return to the configured cutoff
+  void set_capture_everything(bool capture_everything) { this->capture_everything_ = capture_everything; }
+
+  bool get_capture_everything() const { return this->capture_everything_; }
+#endif
 
   Trigger<std::string> *get_wake_word_detected_trigger() { return &this->wake_word_detected_trigger_; }
 
@@ -132,6 +181,50 @@ class MicroWakeWord final : public Component
   uint8_t features_step_size_;
   uint16_t ring_buffer_duration_ms_{DEFAULT_RING_BUFFER_DURATION_MS};  // at most a second, see the schema
 
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+  const char *capture_url_{nullptr};
+  uint32_t capture_duration_ms_{3000};
+  // Quantized probability cutoff mapping 0.0 - 1.0 to 0 - 255. Zero disables sub-detection captures; any nonzero
+  // value captures whenever a model's sliding window average reaches it, even if the model didn't fire.
+  uint8_t capture_probability_cutoff_{0};
+  // Set by set_capture_everything(). Captures every evaluation regardless of the cutoff, so that a session records
+  // all of the room's audio rather than only the part the deployed model scored highly.
+  bool capture_everything_{false};
+  // How long to keep recording past the event before snapshotting. Zero preserves the original behaviour of ending
+  // the clip at the crossing instant.
+  uint32_t capture_post_roll_ms_{0};
+
+  // A capture waiting for its post roll to elapse. One slot is enough: a detection supersedes a pending near miss,
+  // and two detections inside a post roll cannot happen because a detection resets the model's probabilities.
+  struct PendingCapture {
+    DetectionEvent event;
+    uint32_t due_ms;
+    bool active;
+  };
+  PendingCapture capture_pending_{};
+
+  // Minimum spacing between near miss captures. Matching it to capture_duration gives contiguous, non-overlapping
+  // coverage, which is what bulk negative harvesting wants; a shorter interval oversamples the same audio.
+  uint32_t capture_min_interval_ms_{2000};
+
+  // Circular buffer of the raw samples the frontend has consumed, so a detection can be traced backwards to the
+  // audio that caused it. Written only by the inference task.
+  int16_t *capture_ring_{nullptr};
+  size_t capture_ring_samples_{0};
+  uint32_t capture_sample_rate_{0};
+  size_t capture_ring_write_{0};
+  bool capture_ring_wrapped_{false};
+
+  // Unrolled oldest-to-newest copies of the ring, handed to the upload task. Two slots, so a detection can always
+  // be queued even while a near miss captured moments earlier is still uploading.
+  int16_t *capture_snapshot_{nullptr};
+  volatile bool capture_slot_busy_[CAPTURE_SLOTS]{};
+
+  QueueHandle_t capture_queue_{nullptr};
+  StaticTask capture_task_;
+  uint32_t last_capture_ms_{0};
+#endif
+
   // Audio frontend handles generating spectrogram features
   struct FrontendConfig frontend_config_;
   struct FrontendState frontend_state_;
@@ -175,6 +268,40 @@ class MicroWakeWord final : public Component
   /// to the detection_queue_.
   void process_probabilities_();
 
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+  /// @brief Allocates the capture ring and snapshot buffers in external RAM and starts the upload task.
+  /// @return True if capture is ready, false if it could not be set up (capture is then silently inactive)
+  bool setup_capture_();
+
+  /// @brief Appends samples to the capture ring. Must only be called from the inference task.
+  /// @param data (const int16_t *) Buffer of samples the frontend has just consumed
+  /// @param samples (size_t) Number of samples to append
+  void capture_write_(const int16_t *data, size_t samples);
+
+  /// @brief Empties the capture ring, so the next clip starts at the first sample recorded after this point rather
+  /// than running back into audio from before a gap. Must only be called from the inference task, before the
+  /// microphone starts.
+  void capture_discard_ring_();
+
+  /// @brief Takes any capture whose post roll has elapsed. Must only be called from the inference task.
+  void capture_service_pending_();
+
+  /// @brief Copies the ring into a snapshot slot and queues it for upload. Must only be called from the inference
+  /// task.
+  /// @param detection_event (const DetectionEvent &) The event that prompted the capture
+  void capture_take_snapshot_(const DetectionEvent &detection_event);
+
+  /// @brief Unrolls the capture ring into the snapshot buffer and queues it for upload. Must only be called from the
+  /// inference task. Silently skips if a previous upload is still in flight.
+  /// @param detection_event (const DetectionEvent &) The event that prompted the capture
+  void capture_enqueue_(const DetectionEvent &detection_event);
+
+  /// @brief POSTs the snapshot buffer to capture_url_ as a WAV file. Runs on the upload task.
+  void capture_upload_(const CaptureEvent &capture_event);
+
+  static void capture_task(void *params);
+#endif
+
   /// @brief Deletes each model's TFLite interpreters and frees tensor arena memory.
   void unload_models_();
 
@@ -183,6 +310,7 @@ class MicroWakeWord final : public Component
   /// @return True if successful, false if any errors were encountered
   bool update_model_probabilities_(const int8_t audio_features[PREPROCESSOR_FEATURE_SIZE]);
 };
+
 
 }  // namespace esphome::micro_wake_word
 

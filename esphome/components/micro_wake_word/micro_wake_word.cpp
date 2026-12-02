@@ -15,6 +15,12 @@
 #include "esphome/components/ota/ota_backend.h"
 #endif
 
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+#include "esphome/core/alloc_helpers.h"  // str_sprintf; helpers.h stopped re-exporting it in 2026.11
+#include <esp_http_client.h>
+#include <cstring>
+#endif
+
 namespace esphome::micro_wake_word {
 
 // Config validation checks the YAML, this checks the build: a unicore sdkconfig reached any other way
@@ -35,6 +41,28 @@ static const uint32_t INFERENCE_TASK_STACK_SIZE = 8192;
 static const uint32_t INFERENCE_TASK_STACK_SIZE = 3072;
 #endif
 static const UBaseType_t INFERENCE_TASK_PRIORITY = 3;
+
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+// One queue entry per snapshot slot, so queueing never blocks the inference task
+static const ssize_t CAPTURE_QUEUE_LENGTH = CAPTURE_SLOTS;
+// The HTTP client needs considerably more stack than the inference task
+static const uint32_t CAPTURE_TASK_STACK_SIZE = 6144;
+// Below the inference task: uploading must never delay feeding the frontend
+// Above the main loop so uploads are not starved by it, but below the inference task: a capture is a diagnostic
+// and must never delay wake word detection. At priority 1 a 128 KB clip took ~20 s to upload, roughly 5 KB/s, which
+// is three orders of magnitude below what the radio can do and was dropping captures through the busy slot guard.
+static const UBaseType_t CAPTURE_TASK_PRIORITY = 2;
+// Larger chunks mean fewer lwIP calls per clip; 8 KB is comfortably above the MSS without a large stack cost
+static const size_t CAPTURE_WRITE_CHUNK_BYTES = 8192;
+static const int CAPTURE_HTTP_TIMEOUT_MS = 10000;
+static const size_t WAV_HEADER_BYTES = 44;
+// A sustained near miss keeps clearing the capture cutoff on every new probability, so captures are rate limited
+// Default spacing between near miss captures, overridable with capture_min_interval.
+static const uint32_t CAPTURE_MIN_INTERVAL_MS = 2000;
+// Every microWakeWord model is trained at 16 kHz, so this is a safe fallback if the microphone source cannot
+// report its rate yet when the capture buffers are sized
+static const uint32_t DEFAULT_CAPTURE_SAMPLE_RATE = 16000;
+#endif
 
 enum EventGroupBits : uint32_t {
   COMMAND_STOP = (1 << 0),               // Signals the inference task should stop
@@ -99,6 +127,32 @@ void MicroWakeWord::dump_config() {
 #ifdef USE_MICRO_WAKE_WORD_VAD
   this->vad_model_->log_model_config();
 #endif
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+  ESP_LOGCONFIG(TAG, "  trigger window capture:");
+  if (this->capture_url_ == nullptr) {
+    ESP_LOGCONFIG(TAG, "    disabled (no capture_url configured)");
+  } else if (this->capture_ring_ == nullptr) {
+    ESP_LOGCONFIG(TAG, "    FAILED TO START - buffers were not allocated");
+  } else {
+    ESP_LOGCONFIG(TAG, "    url: %s", this->capture_url_);
+    ESP_LOGCONFIG(TAG, "    duration: %u ms", static_cast<unsigned>(this->capture_duration_ms_));
+    ESP_LOGCONFIG(TAG, "    buffer: %u samples at %u Hz (%u byte ring + %u upload slots)",
+                  static_cast<unsigned>(this->capture_ring_samples_),
+                  static_cast<unsigned>(this->capture_sample_rate_),
+                  static_cast<unsigned>(this->capture_ring_samples_ * sizeof(int16_t)),
+                  static_cast<unsigned>(CAPTURE_SLOTS));
+    if (this->capture_probability_cutoff_ > 0) {
+      if (this->capture_post_roll_ms_ > 0) {
+        ESP_LOGCONFIG(TAG, "    post roll: %ums", static_cast<unsigned>(this->capture_post_roll_ms_));
+      }
+      ESP_LOGCONFIG(TAG, "    near miss cutoff: %.2f (min interval %ums)",
+                    this->capture_probability_cutoff_ / 255.0f,
+                    static_cast<unsigned>(this->capture_min_interval_ms_));
+    } else {
+      ESP_LOGCONFIG(TAG, "    near miss capture: disabled");
+    }
+  }
+#endif
 }
 
 void MicroWakeWord::setup() {
@@ -148,6 +202,15 @@ void MicroWakeWord::setup() {
     }
   });
 
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+  if (this->capture_url_ != nullptr) {
+    if (!this->setup_capture_()) {
+      // Capture is a diagnostic aid, so a failure here leaves wake word detection running as normal
+      ESP_LOGW(TAG, "Could not set up trigger window capture; continuing without it");
+    }
+  }
+#endif
+
 #ifdef USE_OTA_STATE_LISTENER
   ota::get_global_ota_callback()->add_global_state_listener(this);
 #endif
@@ -195,6 +258,13 @@ void MicroWakeWord::inference_task(void *params) {
     }
 
     if (!(xEventGroupGetBits(this_mww->event_group_) & ERROR_BITS)) {
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+      // Discard whatever the ring still holds from before the task stopped. stop_after_detection stops the
+      // microphone, so no audio is written while a pipeline runs, and the write pointer is where it was left: the
+      // first capture after a restart would otherwise splice fresh audio onto stale pre-stop audio with nothing to
+      // mark the join, which reads offline as a detection the device somehow missed.
+      this_mww->capture_discard_ring_();
+#endif
       this_mww->microphone_source_->start();
       xEventGroupSetBits(this_mww->event_group_, EventGroupBits::TASK_RUNNING);
 
@@ -231,6 +301,10 @@ void MicroWakeWord::inference_task(void *params) {
           size_t processed_samples = 0;
           const bool feature_generated =
               this_mww->generate_features_(audio_data, samples_available, features_buffer, &processed_samples);
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+          // Mirror exactly what the frontend consumed, before consume() releases it back to the source
+          this_mww->capture_write_(audio_data, processed_samples);
+#endif
           audio_source->consume(processed_samples * sizeof(int16_t));
 
           if (feature_generated) {
@@ -606,6 +680,20 @@ void MicroWakeWord::process_probabilities_() {
     if (model->get_unprocessed_probability_status()) {
       // Only detect wake words if there is a new probability since the last check
       DetectionEvent wake_word_state = model->determine_detected();
+
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+      // Capture the audio behind anything that fired, plus anything that came close enough to be worth training
+      // against. capture_enqueue_ rate limits, so a sustained near miss can't flood the upload task.
+      if (wake_word_state.detected || this->capture_everything_ ||
+          ((this->capture_probability_cutoff_ > 0) &&
+           (wake_word_state.average_probability >= this->capture_probability_cutoff_))) {
+#ifdef USE_MICRO_WAKE_WORD_VAD
+        wake_word_state.blocked_by_vad = wake_word_state.detected && !vad_state.detected;
+#endif
+        this->capture_enqueue_(wake_word_state);
+      }
+#endif
+
       if (wake_word_state.detected) {
 #ifdef USE_MICRO_WAKE_WORD_VAD
         if (vad_state.detected) {
@@ -626,6 +714,318 @@ void MicroWakeWord::process_probabilities_() {
     }
   }
 }
+
+#ifdef USE_MICRO_WAKE_WORD_CAPTURE
+
+/// @brief Writes a 44 byte canonical PCM WAV header. ESP32 is little endian, so the length and rate fields can be
+/// copied in directly.
+static void build_wav_header(uint8_t *header, uint32_t sample_rate, uint32_t data_bytes) {
+  const uint32_t riff_chunk_size = 36 + data_bytes;
+  const uint32_t fmt_chunk_size = 16;
+  const uint16_t audio_format = 1;  // PCM
+  const uint16_t num_channels = 1;
+  const uint16_t bits_per_sample = 16;
+  const uint16_t block_align = num_channels * (bits_per_sample / 8);
+  const uint32_t byte_rate = sample_rate * block_align;
+
+  memcpy(header, "RIFF", 4);
+  memcpy(header + 4, &riff_chunk_size, 4);
+  memcpy(header + 8, "WAVEfmt ", 8);
+  memcpy(header + 16, &fmt_chunk_size, 4);
+  memcpy(header + 20, &audio_format, 2);
+  memcpy(header + 22, &num_channels, 2);
+  memcpy(header + 24, &sample_rate, 4);
+  memcpy(header + 28, &byte_rate, 4);
+  memcpy(header + 32, &block_align, 2);
+  memcpy(header + 34, &bits_per_sample, 2);
+  memcpy(header + 36, "data", 4);
+  memcpy(header + 40, &data_bytes, 4);
+}
+
+bool MicroWakeWord::setup_capture_() {
+  // The microphone source may not report its stream info this early in setup. The frontend is fixed at 16 kHz
+  // regardless, so fall back rather than allocating a zero length buffer that would then fail silently.
+  uint32_t sample_rate = this->microphone_source_->get_audio_stream_info().get_sample_rate();
+  if (sample_rate == 0) {
+    sample_rate = DEFAULT_CAPTURE_SAMPLE_RATE;
+    ESP_LOGW(TAG, "Microphone sample rate unavailable during setup; assuming %u Hz for capture buffers",
+             static_cast<unsigned>(sample_rate));
+  }
+  this->capture_sample_rate_ = sample_rate;
+  // The ring holds the trigger window plus any post roll, so a deferred snapshot still contains the whole clip
+  this->capture_ring_samples_ = (sample_rate / 1000) * (this->capture_duration_ms_ + this->capture_post_roll_ms_);
+
+  // External RAM only: these buffers are far too large to take from internal RAM, and neither is touched from an ISR
+  RAMAllocator<int16_t> allocator(RAMAllocator<int16_t>::ALLOC_EXTERNAL);
+  this->capture_ring_ = allocator.allocate(this->capture_ring_samples_);
+  this->capture_snapshot_ = allocator.allocate(this->capture_ring_samples_ * CAPTURE_SLOTS);
+  if ((this->capture_ring_ == nullptr) || (this->capture_snapshot_ == nullptr)) {
+    ESP_LOGE(TAG, "Failed to allocate capture buffers for %u ms of audio",
+             static_cast<unsigned>(this->capture_duration_ms_));
+    return false;
+  }
+
+  this->capture_queue_ = xQueueCreate(CAPTURE_QUEUE_LENGTH, sizeof(CaptureEvent));
+  if (this->capture_queue_ == nullptr) {
+    ESP_LOGE(TAG, "Failed to create capture queue");
+    return false;
+  }
+
+  // Stack in INTERNAL RAM, not PSRAM. This task does nothing but network I/O, and PSRAM is reached over SPI, so
+  // every stack access during a TCP write pays that cost: uploads ran at roughly 5 KB/s against a radio capable of
+  // 20 Mb/s, and the receiving add-on absorbs the same clip in 30 ms. 6 KB of internal RAM is the right trade.
+  if (!this->capture_task_.create(MicroWakeWord::capture_task, "mww_capture", CAPTURE_TASK_STACK_SIZE, this,
+                                  CAPTURE_TASK_PRIORITY, false)) {
+    ESP_LOGE(TAG, "Failed to create capture upload task");
+    return false;
+  }
+
+  ESP_LOGCONFIG(TAG, "Capturing %u ms trigger windows to %s", static_cast<unsigned>(this->capture_duration_ms_),
+                this->capture_url_);
+  if (this->capture_probability_cutoff_ > 0) {
+    ESP_LOGCONFIG(TAG, "  Also capturing near misses at or above probability %.2f",
+                  this->capture_probability_cutoff_ / 255.0f);
+  }
+  return true;
+}
+
+void MicroWakeWord::capture_discard_ring_() {
+  // Also drops any deferred capture: its post roll would be filled with audio from after the gap.
+  this->capture_pending_.active = false;
+  this->capture_ring_write_ = 0;
+  this->capture_ring_wrapped_ = false;
+}
+
+void MicroWakeWord::capture_write_(const int16_t *data, size_t samples) {
+  // Runs on the inference task for every chunk the frontend consumed, so it is the natural place to notice
+  // that a deferred capture is due. Services first so the pending clip ends before the newest samples land.
+  this->capture_service_pending_();
+
+  if ((this->capture_ring_ == nullptr) || (samples == 0)) {
+    return;
+  }
+
+  if (samples >= this->capture_ring_samples_) {
+    // The chunk is larger than the whole ring, so only its newest samples can survive
+    data += samples - this->capture_ring_samples_;
+    samples = this->capture_ring_samples_;
+    this->capture_ring_write_ = 0;
+    this->capture_ring_wrapped_ = true;
+  }
+
+  const size_t until_end = this->capture_ring_samples_ - this->capture_ring_write_;
+  const size_t first = std::min(samples, until_end);
+  memcpy(this->capture_ring_ + this->capture_ring_write_, data, first * sizeof(int16_t));
+  this->capture_ring_write_ += first;
+
+  if (this->capture_ring_write_ >= this->capture_ring_samples_) {
+    this->capture_ring_write_ = 0;
+    this->capture_ring_wrapped_ = true;
+  }
+
+  const size_t remaining = samples - first;
+  if (remaining > 0) {
+    memcpy(this->capture_ring_, data + first, remaining * sizeof(int16_t));
+    this->capture_ring_write_ = remaining;
+  }
+}
+
+void MicroWakeWord::capture_enqueue_(const DetectionEvent &detection_event) {
+  if ((this->capture_ring_ == nullptr) || (this->capture_queue_ == nullptr)) {
+    return;
+  }
+
+  // Rate limiting exists to stop a sustained near miss from flooding the upload task, so it must never apply to an
+  // actual detection: a worthless near miss arriving moments earlier would otherwise suppress the far more valuable
+  // capture of a real wake word.
+  const uint32_t now = millis();
+  if (!detection_event.detected && (this->last_capture_ms_ != 0) &&
+      ((now - this->last_capture_ms_) < this->capture_min_interval_ms_)) {
+    ESP_LOGD(TAG, "Near miss capture rate limited; skipping");
+    return;
+  }
+
+  // A detection cannot have a post roll: stop_after_detection halts the inference task, so no audio is written to
+  // the ring while the voice assistant holds the microphone, and the deferred snapshot would only be taken when the
+  // task resumes - ending at the detection instant anyway. Snapshot immediately instead, which gives a detection the
+  // whole ring as pre roll rather than a snapshot stranded behind an arbitrary pause.
+  if ((this->capture_post_roll_ms_ > 0) && !detection_event.detected) {
+    // Hold the event until the post roll elapses. A detection arriving meanwhile supersedes a pending near miss of
+    // the same utterance, which is the pair we most want to keep whole.
+    if (!this->capture_pending_.active || (detection_event.detected && !this->capture_pending_.event.detected)) {
+      this->capture_pending_.event = detection_event;
+      this->capture_pending_.due_ms = now + this->capture_post_roll_ms_;
+      this->capture_pending_.active = true;
+    }
+    this->last_capture_ms_ = now;
+    return;
+  }
+
+  if (detection_event.detected) {
+    // The pending near miss is the same utterance; the detection's snapshot supersedes it
+    this->capture_pending_.active = false;
+  }
+  this->capture_take_snapshot_(detection_event);
+}
+
+void MicroWakeWord::capture_service_pending_() {
+  if (!this->capture_pending_.active) {
+    return;
+  }
+  // Signed comparison so the wrap at 49 days cannot strand a pending capture
+  if (static_cast<int32_t>(millis() - this->capture_pending_.due_ms) < 0) {
+    return;
+  }
+  this->capture_pending_.active = false;
+  this->capture_take_snapshot_(this->capture_pending_.event);
+}
+
+void MicroWakeWord::capture_take_snapshot_(const DetectionEvent &detection_event) {
+  uint8_t slot = CAPTURE_SLOTS;
+  for (uint8_t i = 0; i < CAPTURE_SLOTS; ++i) {
+    if (!this->capture_slot_busy_[i]) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot == CAPTURE_SLOTS) {
+    ESP_LOGD(TAG, "All capture buffers are still uploading; skipping this one");
+    return;
+  }
+
+  const size_t available = this->capture_ring_wrapped_ ? this->capture_ring_samples_ : this->capture_ring_write_;
+  if (available == 0) {
+    return;
+  }
+
+  // Unroll oldest to newest so the snapshot is plain PCM ending at the moment the model fired
+  int16_t *const snapshot = this->capture_snapshot_ + (static_cast<size_t>(slot) * this->capture_ring_samples_);
+  if (this->capture_ring_wrapped_) {
+    const size_t tail = this->capture_ring_samples_ - this->capture_ring_write_;
+    memcpy(snapshot, this->capture_ring_ + this->capture_ring_write_, tail * sizeof(int16_t));
+    memcpy(snapshot + tail, this->capture_ring_, this->capture_ring_write_ * sizeof(int16_t));
+  } else {
+    memcpy(snapshot, this->capture_ring_, available * sizeof(int16_t));
+  }
+
+  CaptureEvent capture_event{};
+  const char *wake_word =
+      (detection_event.wake_word != nullptr) ? detection_event.wake_word->c_str() : "unknown";
+
+  // The wake word is a friendly name and may contain spaces, which esp_http_client refuses to parse in a query
+  // string. The receiver normalizes the same way, so substitute rather than percent encode on the device.
+  size_t length = 0;
+  for (const char *c = wake_word; (*c != '\0') && (length < sizeof(capture_event.wake_word) - 1); ++c) {
+    const bool alphanumeric =
+        ((*c >= 'A') && (*c <= 'Z')) || ((*c >= 'a') && (*c <= 'z')) || ((*c >= '0') && (*c <= '9'));
+    capture_event.wake_word[length++] = alphanumeric ? *c : '_';
+  }
+  capture_event.wake_word[length] = '\0';
+  capture_event.average_probability = detection_event.average_probability;
+  capture_event.max_probability = detection_event.max_probability;
+  capture_event.detected = detection_event.detected;
+  capture_event.blocked_by_vad = detection_event.blocked_by_vad;
+  capture_event.samples = available;
+  capture_event.slot = slot;
+  // Prefer the live rate, but fall back to whatever the buffers were sized for so the WAV header is never zero
+  const uint32_t live_sample_rate = this->microphone_source_->get_audio_stream_info().get_sample_rate();
+  capture_event.sample_rate = (live_sample_rate > 0) ? live_sample_rate : this->capture_sample_rate_;
+
+  this->capture_slot_busy_[slot] = true;
+  if (xQueueSend(this->capture_queue_, &capture_event, 0) != pdTRUE) {
+    this->capture_slot_busy_[slot] = false;
+    return;
+  }
+  // The deferred path already stamped this when the event arrived, which is the instant the rate limit should
+  // measure from; restamping here would let a long post roll stretch the spacing between near misses.
+  if (this->capture_post_roll_ms_ == 0) {
+    this->last_capture_ms_ = millis();
+  }
+}
+
+void MicroWakeWord::capture_task(void *params) {
+  MicroWakeWord *this_mww = (MicroWakeWord *) params;
+  CaptureEvent capture_event;
+
+  while (true) {
+    if (xQueueReceive(this_mww->capture_queue_, &capture_event, portMAX_DELAY) == pdTRUE) {
+      this_mww->capture_upload_(capture_event);
+      // Released only once the slot is free for the inference task to overwrite
+      this_mww->capture_slot_busy_[capture_event.slot] = false;
+    }
+  }
+}
+
+void MicroWakeWord::capture_upload_(const CaptureEvent &capture_event) {
+  const uint32_t data_bytes = capture_event.samples * sizeof(int16_t);
+
+  // Metadata rides in the query string so the receiver can name and file the clip without decoding the body. The
+  // device name matters once more than one device uploads to the same collector: without it, clips from different
+  // rooms and different speakers are indistinguishable once filed.
+  const std::string url =
+      str_sprintf("%s?device=%s&wake_word=%s&avg=%u&max=%u&detected=%u&vad_blocked=%u", this->capture_url_,
+                  App.get_name().c_str(), capture_event.wake_word, capture_event.average_probability,
+                  capture_event.max_probability, capture_event.detected ? 1 : 0,
+                  capture_event.blocked_by_vad ? 1 : 0);
+
+  esp_http_client_config_t config = {};
+  config.url = url.c_str();
+  config.method = HTTP_METHOD_POST;
+  config.timeout_ms = CAPTURE_HTTP_TIMEOUT_MS;
+
+  esp_http_client_handle_t client = esp_http_client_init(&config);
+  if (client == nullptr) {
+    ESP_LOGW(TAG, "Failed to initialize HTTP client for capture upload");
+    return;
+  }
+
+  esp_http_client_set_header(client, "Content-Type", "audio/wav");
+
+  esp_err_t err = esp_http_client_open(client, WAV_HEADER_BYTES + data_bytes);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Capture upload could not connect: %s", esp_err_to_name(err));
+    esp_http_client_cleanup(client);
+    return;
+  }
+
+  uint8_t header[WAV_HEADER_BYTES];
+  build_wav_header(header, capture_event.sample_rate, data_bytes);
+
+  bool write_ok = (esp_http_client_write(client, reinterpret_cast<const char *>(header), WAV_HEADER_BYTES) ==
+                   static_cast<int>(WAV_HEADER_BYTES));
+
+  const uint8_t *pcm = reinterpret_cast<const uint8_t *>(
+      this->capture_snapshot_ + (static_cast<size_t>(capture_event.slot) * this->capture_ring_samples_));
+  size_t remaining = data_bytes;
+  while (write_ok && (remaining > 0)) {
+    const size_t chunk = std::min(remaining, CAPTURE_WRITE_CHUNK_BYTES);
+    const int written = esp_http_client_write(client, reinterpret_cast<const char *>(pcm), chunk);
+    if (written <= 0) {
+      write_ok = false;
+      break;
+    }
+    pcm += written;
+    remaining -= written;
+  }
+
+  if (write_ok) {
+    esp_http_client_fetch_headers(client);
+    const int status = esp_http_client_get_status_code(client);
+    if ((status >= 200) && (status < 300)) {
+      ESP_LOGD(TAG, "Uploaded capture for '%s' (average probability %.2f, detected %s)", capture_event.wake_word,
+               capture_event.average_probability / 255.0f, YESNO(capture_event.detected));
+    } else {
+      ESP_LOGW(TAG, "Capture upload rejected with status %d", status);
+    }
+  } else {
+    ESP_LOGW(TAG, "Capture upload failed while sending audio");
+  }
+
+  esp_http_client_close(client);
+  esp_http_client_cleanup(client);
+}
+
+#endif  // USE_MICRO_WAKE_WORD_CAPTURE
 
 void MicroWakeWord::unload_models_() {
   for (auto &model : this->wake_word_models_) {

@@ -49,6 +49,13 @@ CONF_TASK_CORE = "task_core"
 CONF_FEATURE_STEP_SIZE = "feature_step_size"
 CONF_MODELS = "models"
 CONF_RING_BUFFER_DURATION = "ring_buffer_duration"
+
+CONF_CAPTURE_URL = "capture_url"
+CONF_CAPTURE_DURATION = "capture_duration"
+CONF_CAPTURE_PROBABILITY_CUTOFF = "capture_probability_cutoff"
+CONF_CAPTURE_MIN_INTERVAL = "capture_min_interval"
+CONF_CAPTURE_POST_ROLL = "capture_post_roll"
+CONF_CAPTURE_EVERYTHING = "capture_everything"
 CONF_ON_WAKE_WORD_DETECTED = "on_wake_word_detected"
 CONF_PREFER_INTERNAL_RAM = "prefer_internal_ram"
 CONF_PROBABILITY_CUTOFF = "probability_cutoff"
@@ -466,6 +473,23 @@ CONFIG_SCHEMA = cv.All(
                 cv.Range(min=MIN_RING_BUFFER_DURATION, max=MAX_RING_BUFFER_DURATION),
             ),
             cv.Optional(CONF_TASK_STACK_IN_PSRAM): psram.validate_task_stack_in_psram,
+            # Diagnostic: POST the audio window that preceded a detection to an external collector, so false
+            # positives can be retrained against the audio that actually caused them. Omit to compile capture out.
+            cv.Optional(CONF_CAPTURE_URL): cv.string,
+            cv.Optional(
+                CONF_CAPTURE_DURATION, default="3s"
+            ): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_CAPTURE_PROBABILITY_CUTOFF): cv.percentage,
+            # Matching this to capture_duration gives contiguous, non-overlapping coverage, which is what bulk
+            # negative harvesting wants. Detections are never rate limited, only near misses.
+            cv.Optional(
+                CONF_CAPTURE_MIN_INTERVAL, default="2s"
+            ): cv.positive_time_period_milliseconds,
+            # A capture otherwise ends at the instant the model crossed, so the audio the model was still responding
+            # to is missing and offline scoring disagrees with the device. Costs ring memory and clip length.
+            cv.Optional(
+                CONF_CAPTURE_POST_ROLL, default="0s"
+            ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_MODEL): cv.invalid(
                 f"The {CONF_MODEL} parameter has moved to be a list element under the {CONF_MODELS} parameter."
             ),
@@ -583,6 +607,27 @@ async def to_code(config):
     cg.add_build_flag("-DTF_LITE_DISABLE_X86_NEON")
     cg.add_build_flag("-DESP_NN")
 
+    if capture_url := config.get(CONF_CAPTURE_URL):
+        cg.add_define("USE_MICRO_WAKE_WORD_CAPTURE")
+        cg.add(var.set_capture_url(capture_url))
+        cg.add(
+            var.set_capture_duration_ms(
+                config[CONF_CAPTURE_DURATION].total_milliseconds
+            )
+        )
+        if (cutoff := config.get(CONF_CAPTURE_PROBABILITY_CUTOFF)) is not None:
+            cg.add(var.set_capture_probability_cutoff(int(cutoff * 255)))
+        cg.add(
+            var.set_capture_min_interval_ms(
+                config[CONF_CAPTURE_MIN_INTERVAL].total_milliseconds
+            )
+        )
+        cg.add(
+            var.set_capture_post_roll_ms(
+                config[CONF_CAPTURE_POST_ROLL].total_milliseconds
+            )
+        )
+
     if vad_model := config.get(CONF_VAD):
         cg.add_define("USE_MICRO_WAKE_WORD_VAD")
 
@@ -671,6 +716,28 @@ automation.register_apply_action(
 )
 automation.register_apply_condition(
     "micro_wake_word.is_running", MICRO_WAKE_WORD_ACTION_SCHEMA, "is_running()"
+)
+
+
+CAPTURE_EVERYTHING_ACTION_SCHEMA = cv.maybe_simple_value(
+    {
+        cv.GenerateID(): cv.use_id(MicroWakeWord),
+        cv.Required(CONF_CAPTURE_EVERYTHING): cv.templatable(cv.boolean),
+    },
+    key=CONF_CAPTURE_EVERYTHING,
+)
+
+automation.register_apply_action(
+    "micro_wake_word.set_capture_everything",
+    CAPTURE_EVERYTHING_ACTION_SCHEMA,
+    automation.ApplyCall(
+        "set_capture_everything({})", ((CONF_CAPTURE_EVERYTHING, cg.bool_),)
+    ),
+)
+automation.register_apply_condition(
+    "micro_wake_word.is_capturing_everything",
+    MICRO_WAKE_WORD_ACTION_SCHEMA,
+    "get_capture_everything()",
 )
 
 
